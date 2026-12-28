@@ -655,7 +655,10 @@ public final class ReaderSession: NSObject {
 }
 
 extension ReaderSession: WKNavigationDelegate {
-  public func webView(_: WKWebView, didCommit _: WKNavigation!) {
+  public func webView(_ webView: WKWebView, didCommit _: WKNavigation!) {
+    // An empty document can be committed in place of a load WebKit refused
+    // (seen on macOS 26); only a page from the web counts as an answer.
+    guard let scheme = webView.url?.scheme, scheme == "https" || scheme == "http" else { return }
     loadCommitted = true
     loadFailed = false
   }

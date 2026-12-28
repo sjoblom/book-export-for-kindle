@@ -172,7 +172,7 @@ final class ReaderHostingTests: XCTestCase {
       _ = try await backend.signIn()
       XCTFail("expected an error")
     } catch { XCTAssertEqual(error as? ReaderSession.UnreachableError, .init()) }
-    XCTAssertEqual(placements, [], "no blank sign-in page (\(address))")
+    XCTAssertEqual(placements, [], "no blank sign-in page (\(address), at \(String(describing: backend.session.currentURL)))")
   }
 
   func testWithoutAShellTheReaderStaysInItsHost() async throws {
