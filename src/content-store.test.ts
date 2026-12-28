@@ -110,6 +110,31 @@ describe('selectReusableChunks', () => {
     expect(selectReusableChunks(store, metadata)).toEqual([])
   })
 
+  it('keeps the blank pages of an ordinary book', () => {
+    const blank = { ...chunk(1), text: '' }
+    const all = [chunk(0), blank, chunk(2)]
+    const metadata = { captureId: 'capture-a', pages: pagesOf(all) }
+
+    expect(
+      selectReusableChunks({ captureId: 'capture-a', chunks: all }, metadata)
+    ).toEqual(all)
+  })
+
+  it('does not take a book that is mostly blank for one that was read', () => {
+    const all = [0, 1, 2, 3].map((index) => ({
+      ...chunk(index),
+      text: index === 0 ? 'Title' : ' '
+    }))
+    const metadata = { captureId: 'capture-a', pages: pagesOf(all) }
+
+    expect(
+      selectReusableChunks({ captureId: 'capture-a', chunks: all }, metadata)
+    ).toEqual([all[0]])
+    // The blank front pages of a run cut short say nothing about the rest.
+    const cutShort = { captureId: 'capture-a', chunks: all.slice(0, 3) }
+    expect(selectReusableChunks(cutShort, metadata)).toHaveLength(3)
+  })
+
   it('leaves out junk chunks without condemning the whole file', () => {
     const store = {
       chunks: [chunk(0), { index: 1, page: 2 } as ContentChunk]

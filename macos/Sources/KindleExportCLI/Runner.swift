@@ -116,9 +116,14 @@ final class Runner: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
   private func login() async -> Int32 {
     Terminal.print("Checking your Amazon sign-in...")
-    if await backend.signIn() {
-      Terminal.print("Signed in to Amazon. Book Export for Kindle.app shares this sign-in.")
-      return 0
+    do {
+      if try await backend.signIn() {
+        Terminal.print("Signed in to Amazon. Book Export for Kindle.app shares this sign-in.")
+        return 0
+      }
+    } catch {
+      Terminal.error("book-export: \(Terminal.describe(error))")
+      return 1
     }
     Terminal.error("Could not confirm the sign-in (the window was closed, or it timed out).")
     return 1
@@ -215,7 +220,7 @@ final class Runner: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var incomplete: [String] = []
     var interrupted = false
 
-    for asin in asins {
+    for (index, asin) in asins.enumerated() {
       if Task.isCancelled {
         interrupted = true
         break
@@ -251,6 +256,13 @@ final class Runner: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         failures.append(asin)
         Terminal.error("[\(asin)] failed: \(Terminal.describe(error))")
+        // Every book after this one would only ask for the same sign-in.
+        if case CaptureEngine.CaptureError.needsSignIn = error, index + 1 < asins.count {
+          let rest = asins[(index + 1)...]
+          failures += rest
+          Terminal.error("not started without a sign-in: \(rest.joined(separator: ", "))")
+          break
+        }
       }
     }
 
@@ -344,7 +356,7 @@ final class Runner: NSObject, NSApplicationDelegate, NSWindowDelegate {
       return try await backend.fetchLibrary(limit: limit)
     } catch LibraryService.LibraryError.notSignedIn where Terminal.isInteractive {
       Terminal.error("Amazon wants you to sign in — its page is opening in a window.")
-      guard await backend.signIn() else { throw LibraryService.LibraryError.notSignedIn }
+      guard try await backend.signIn() else { throw LibraryService.LibraryError.notSignedIn }
       return try await backend.fetchLibrary(limit: limit)
     }
   }

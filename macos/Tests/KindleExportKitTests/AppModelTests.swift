@@ -37,6 +37,10 @@ final class FakeBackend: AppBackend {
   var events: [PipelineEvent] = []
   /// Thrown by the next book instead of a result.
   var failNext: String?
+  /// While set, every book needs a sign-in it doesn't get.
+  var signInMissing = false
+  /// Thrown by `signIn()`.
+  var loginError: Error?
   var fellShortNext = false
 
   var libraryWaiting: Bool { !libraryWaiters.isEmpty }
@@ -88,8 +92,9 @@ final class FakeBackend: AppBackend {
     }
   }
 
-  func signIn() async -> Bool {
+  func signIn() async throws -> Bool {
     logins += 1
+    if let loginError { throw loginError }
     return loginConfirms
   }
 
@@ -108,6 +113,7 @@ final class FakeBackend: AppBackend {
       try Task.checkCancellation()
     }
     for event in events { emit(event) }
+    if signInMissing { throw CaptureEngine.CaptureError.needsSignIn }
     if let message = failNext {
       failNext = nil
       throw CaptureEngine.CaptureError.failed(message)
@@ -525,6 +531,61 @@ final class AppModelTests: XCTestCase {
     backend.releaseBook()
     try await idle()
     XCTAssertEqual(queued(), ["B00TEST:done", "B00OTHER:done"])
+  }
+
+  func testAMissingSignInHoldsTheQueueInsteadOfAskingForEveryBook() async throws {
+    try await idle()
+    backend.signInMissing = true
+    backend.holdBooks = true
+    for asin in ["B00TEST", "B00OTHER", "B00THIRD"] {
+      _ = await post("/api/export", ["asin": asin])
+    }
+    try await until("the first book to start") { backend.bookWaiting }
+    backend.holdBooks = false
+    backend.releaseBook()
+    try await idle()
+
+    // Asked once; nothing failed, everything waits.
+    XCTAssertEqual(backend.calls.map(\.asin), ["B00TEST"])
+    XCTAssertEqual(queued(), ["B00TEST:queued", "B00OTHER:queued", "B00THIRD:queued"])
+    XCTAssertEqual(model.amazon, .signedOut)
+
+    // Closing the sign-in page again changes nothing.
+    backend.loginConfirms = false
+    _ = await post("/api/login")
+    try await idle()
+    XCTAssertEqual(backend.calls.count, 1)
+
+    // Signing in carries on by itself. The book that was cut off is captured
+    // afresh rather than built from the pages it got to.
+    backend.signInMissing = false
+    backend.loginConfirms = true
+    _ = await post("/api/login")
+    try await until("the queue to finish") { model.books.allSatisfy { $0.status.isFinished } }
+    XCTAssertEqual(queued(), ["B00TEST:done", "B00OTHER:done", "B00THIRD:done"])
+    XCTAssertEqual(backend.calls.map(\.options.forceCapture), [false, true, false, false])
+  }
+
+  func testClickingABookAsksForTheMissingSignInAgain() async throws {
+    try await idle()
+    backend.signInMissing = true
+    _ = await post("/api/export", ["asin": "B00TEST"])
+    try await until("the book to be tried") { backend.calls.count == 1 }
+    try await idle()
+    _ = await post("/api/export", ["asin": "B00OTHER"])
+    try await until("the queue to be tried again") { backend.calls.count == 2 }
+    try await idle()
+    XCTAssertEqual(queued(), ["B00TEST:queued", "B00OTHER:queued"])
+  }
+
+  func testSaysAmazonCannotBeReachedInsteadOfSignedOut() async throws {
+    try await idle()
+    backend.loginError = ReaderSession.UnreachableError()
+    _ = await post("/api/login")
+    try await idle()
+    XCTAssertEqual(
+      model.amazonError, "Can’t reach Amazon. Check your internet connection, then try again.")
+    XCTAssertNotEqual(model.amazon, .signedOut)
   }
 
   func testDoesNotQueueABookTwice() async throws {

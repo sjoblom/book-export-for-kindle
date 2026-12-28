@@ -65,7 +65,7 @@ public actor BookPipeline {
     public var forceCapture: Bool
     /// Re-read every page, discarding text from a previous run.
     public var forceOcr: Bool
-    /// Vision recognition languages (BCP-47); `nil` for Vision's default.
+    /// Vision recognition languages (BCP-47); `nil` to go by the book's own.
     public var languages: [String]?
     /// Pages read in parallel.
     public var concurrency: Int
@@ -97,6 +97,8 @@ public actor BookPipeline {
     case captureProducedNoPages
     case noCapturedPages
     case noTranscribedText
+    /// Every page was looked at and none had text on it.
+    case nothingReadable
 
     public var errorDescription: String? {
       switch self {
@@ -104,6 +106,9 @@ public actor BookPipeline {
       case .captureProducedNoPages: return "capture produced no page images"
       case .noCapturedPages: return "no captured pages — capture the book first"
       case .noTranscribedText: return "no transcribed text — read the pages first"
+      case .nothingReadable:
+        return "No text could be read from this book. It may be all pictures, or in a script "
+          + "this Mac cannot read."
       }
     }
   }
@@ -157,7 +162,9 @@ public actor BookPipeline {
       bookDir: store.bookDir, command: "\(ownerName) \(options.command.rawValue)",
       probes: lockProbes
     ) {
-      try await processLocked(store: store, options: options, emit: emit)
+      try await KeepAwake.during(.system, reason: "Exporting a Kindle book") {
+        try await processLocked(store: store, options: options, emit: emit)
+      }
     }
   }
 
@@ -166,6 +173,8 @@ public actor BookPipeline {
   {
     let startedAt = Date()
     let core = try pipelineCore()
+    // Left by a run that was killed while capturing the book again.
+    try? store.discardRecapture()
 
     // A run can reach the same conclusion twice; the reader needs it once.
     var said = Set<String>()
@@ -245,7 +254,14 @@ public actor BookPipeline {
     store: BookStore, options: Options, core: PipelineCore, emit: (PipelineEvent) -> Void,
     progress: @escaping Emit
   ) async throws -> BookMetadataFile? {
-    if !options.forceCapture, let existing = store.readMetadata(), !existing.pages.isEmpty {
+    let existing = store.readMetadata().flatMap { $0.pages.isEmpty ? nil : $0 }
+    // Whether the capture on disk can still become a whole export: its pages
+    // have their text, or the images to read it from.
+    let usable = try existing.map { try isUsable($0, store: store, core: core) } ?? false
+
+    // Pages that are missing text and have lost their images can only be
+    // captured again, whether or not that was asked for.
+    if !options.forceCapture, let existing, usable || capture == nil {
       emit(.info("capture: reusing \(existing.pages.count) existing page images"))
       reportIncompleteCapture(existing, core: core, emit: emit)
       return existing
@@ -256,6 +272,77 @@ public actor BookPipeline {
     emit(.stage(.capture))
     emit(.info("capture: opening Kindle reader"))
 
+    // With a capture already on disk the new one is made beside it: it may
+    // stop sooner than the old one did, and then the old one is the better book.
+    let target = existing == nil ? store : store.recapture
+    do {
+      try await KeepAwake.during(.systemAndDisplay, reason: "Capturing a Kindle book") {
+        try await runCapture(capture, into: target, progress: progress)
+      }
+    } catch {
+      if let existing {
+        // Cancelled on purpose: leave the book as it was. Otherwise what was
+        // captured before the failure is still worth having if it got further.
+        if !(error is CancellationError), !Task.isCancelled,
+          let partial = target.readMetadata(), !usable || partial.supersedes(existing),
+          !partial.pages.isEmpty
+        {
+          try? store.adoptRecapture()
+        }
+        try? store.discardRecapture()
+      }
+      throw error
+    }
+
+    guard let metadata = target.readMetadata(), !metadata.pages.isEmpty else {
+      if existing != nil { try? store.discardRecapture() }
+      throw PipelineError.captureProducedNoPages
+    }
+
+    if let existing {
+      if usable, !metadata.supersedes(existing) {
+        try store.discardRecapture()
+        emit(
+          .warn(
+            "the new capture stopped at page \(metadata.reachedPage), before the copy you already "
+              + "have (page \(existing.reachedPage)) — kept the earlier copy"))
+        reportIncompleteCapture(existing, core: core, emit: emit)
+        return existing
+      }
+      try store.adoptRecapture()
+    } else {
+      // Text left from pages that no longer exist; dropping it makes this
+      // run export this capture.
+      try store.invalidateContent()
+    }
+
+    emit(.info("capture: \(metadata.pages.count) page images"))
+    reportIncompleteCapture(metadata, core: core, emit: emit)
+
+    // Amazon's render payloads are only useful during the capture itself.
+    if let render = try? store.cleanRenderData(), render.freed > 0 {
+      emit(.info("capture: freed \(formatBytes(render.freed)) of render data"))
+    }
+
+    return metadata
+  }
+
+  /// Every page of the capture has text, or an image to read it from.
+  private func isUsable(_ metadata: BookMetadataFile, store: BookStore, core: PipelineCore) throws
+    -> Bool
+  {
+    let missing = Set(
+      try core.bookCompleteness(metadata: metadata, content: store.readContent())
+        .missingPages.map(\.index))
+    return metadata.pages.allSatisfy { page in
+      !missing.contains(page.index)
+        || FileManager.default.fileExists(atPath: store.resolveScreenshotPath(page.screenshot).path)
+    }
+  }
+
+  private func runCapture(_ capture: Capture, into store: BookStore, progress: @escaping Emit)
+    async throws
+  {
     // The capture rewrites metadata.json after every page, so progress is
     // read from disk rather than threaded through the capture code.
     let poll = Task.detached { [store] in
@@ -276,25 +363,6 @@ public actor BookPipeline {
     defer { poll.cancel() }
 
     try await capture(store.asin, store)
-    poll.cancel()
-
-    guard let metadata = store.readMetadata(), !metadata.pages.isEmpty else {
-      throw PipelineError.captureProducedNoPages
-    }
-
-    // The previous transcription was read from page images that no longer
-    // exist; dropping it makes a forced re-capture re-export this capture.
-    try store.invalidateContent()
-
-    emit(.info("capture: \(metadata.pages.count) page images"))
-    reportIncompleteCapture(metadata, core: core, emit: emit)
-
-    // Amazon's render payloads are only useful during the capture itself.
-    if let render = try? store.cleanRenderData(), render.freed > 0 {
-      emit(.info("capture: freed \(formatBytes(render.freed)) of render data"))
-    }
-
-    return metadata
   }
 
   private func transcribeStage(
@@ -311,15 +379,30 @@ public actor BookPipeline {
 
     emit(.stage(.transcribe))
 
+    var languages = options.languages
+    if languages == nil {
+      switch RecognitionLanguages.choose(for: metadata.language) {
+      case .visionDefault: break
+      case .languages(let chosen): languages = chosen
+      case .unsupported(let name):
+        emit(
+          .warn("this Mac cannot read text in \(name), so the text may be wrong or missing"))
+      }
+    }
+
     let transcriber = Transcriber(
       store: store, core: try makeCore(),
       ocr: recognizer
-        ?? VisionOCR(languages: options.languages, maxConcurrent: options.concurrency))
+        ?? VisionOCR(languages: languages, maxConcurrent: options.concurrency))
     let result = try await transcriber.transcribe(
       options: Transcriber.Options(concurrency: options.concurrency, force: options.forceOcr),
       onProgress: { done, total in progress(.transcribeProgress(done: done, total: total)) })
 
     guard !result.content.isEmpty else { throw PipelineError.noTranscribedText }
+    let hasText = result.content.contains {
+      !($0.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    if !hasText, result.failedPages.isEmpty { throw PipelineError.nothingReadable }
 
     let failed = result.failedPages
     if !failed.isEmpty {

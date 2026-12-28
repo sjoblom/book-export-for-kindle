@@ -58,6 +58,9 @@ public final class AppModel {
   /// coalesced over `environment.broadcastDelay`.
   public var onStateChange: ((String) -> Void)?
   private var broadcastScheduled = false
+  /// A book needed a sign-in it didn't get: the queue stands still until there
+  /// is one.
+  private(set) var queueNeedsSignIn = false
 
   public let environment: AppEnvironment
   private let backend: AppBackend
@@ -410,7 +413,8 @@ public final class AppModel {
     broadcast()
 
     Task { @MainActor in
-      let confirmed = await backend.signIn()
+      var confirmed = false
+      do { confirmed = try await backend.signIn() } catch { amazonError = describeError(error) }
       if !confirmed || disposed {
         // Cancelling is an answer, not a new fact about the session:
         // whatever was known before still holds.
@@ -420,6 +424,7 @@ public final class AppModel {
       }
 
       amazon = .signedIn
+      queueNeedsSignIn = false
       busy = .library
       broadcast()
       _ = await fetchLibraryOnce()
@@ -436,6 +441,7 @@ public final class AppModel {
       let fetchedAt = Self.now()
       library = LibraryState(books: books, fetchedAt: fetchedAt, fromCache: false)
       amazon = .signedIn
+      queueNeedsSignIn = false
       LibraryCache.write(
         LibraryCache.Cached(books: books, fetchedAt: fetchedAt), to: environment.libraryCacheDir)
       return .ok
@@ -484,6 +490,8 @@ public final class AppModel {
     // Stop already cleared everything that was waiting; a book clicked after
     // it is a fresh request and should run once the current one is done.
     stopRequested = false
+    // Clicking a book is also a fresh reason to ask for a sign-in.
+    queueNeedsSignIn = false
 
     let finished = books.filter { $0.status.isFinished }
     if finished.count > Self.maxFinishedBooks {
@@ -552,7 +560,7 @@ public final class AppModel {
   private func pump() {
     if disposed || busy != nil { return }
 
-    if !books.contains(where: { $0.status == .queued }) {
+    if queueNeedsSignIn || !books.contains(where: { $0.status == .queued }) {
       if refreshAfterQueue {
         refreshAfterQueue = false
         startLibraryRefresh()
@@ -566,7 +574,7 @@ public final class AppModel {
   }
 
   private func runQueue() async {
-    while !disposed, let book = books.first(where: { $0.status == .queued }) {
+    while !disposed, !queueNeedsSignIn, let book = books.first(where: { $0.status == .queued }) {
       await exportBook(book)
     }
     stopRequested = false
@@ -609,6 +617,18 @@ public final class AppModel {
         // list, and its card shows what is on disk.
         books.removeAll { $0 === book }
         queueLog(.info, book.asin, "export cancelled")
+        await refreshDiskBooks()
+        broadcast()
+        return
+      }
+      if case CaptureEngine.CaptureError.needsSignIn = error {
+        // The sign-in was closed or never finished. Every book behind this one
+        // would only ask again, so they all wait, this one included, until
+        // the person signs in or clicks a book.
+        queueNeedsSignIn = true
+        amazon = .signedOut
+        book.waitAgain()
+        queueLog(.warn, book.asin, "waiting for a sign-in to Amazon")
         await refreshDiskBooks()
         broadcast()
         return

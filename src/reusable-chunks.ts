@@ -9,6 +9,12 @@ import type { BookMetadata, ContentChunk, ContentStore } from './types'
  *
  * Everything else is dropped, so a caller can treat the result as "what this
  * run does not have to read again" without checking anything itself.
+ *
+ * Blank pages count, up to a point: when most of a book reads as blank, the
+ * text recognition failed on it (a script it was not told to expect, say), so
+ * the blanks are dropped too. The book then counts as missing those pages
+ * instead of passing for a finished book with nothing in it, and its page
+ * images are kept.
  */
 export function selectReusableChunks(
   store: ContentStore | undefined,
@@ -40,12 +46,18 @@ export function selectReusableChunks(
   for (const chunk of chunks) {
     if (!belongs(chunk) || seen.has(chunk.index)) continue
     // A blank page reads as an empty string, which is a real answer worth
-    // keeping. A chunk with no text field at all is junk and gets read again.
+    // keeping (unless most pages do, see below). A chunk with no text field at all is junk and gets read again.
     if (typeof chunk.text !== 'string') continue
 
     seen.add(chunk.index)
     reusable.push(chunk)
   }
 
-  return reusable.toSorted((a, b) => a.index - b.index)
+  // Against every captured page, not the pages read so far: a run interrupted
+  // after a cover and a few blank front pages says nothing about the book.
+  const withText = reusable.filter((chunk) => chunk.text.trim() !== '')
+  const blanks = reusable.length - withText.length
+  const kept = blanks * 2 > pageByIndex.size ? withText : reusable
+
+  return kept.toSorted((a, b) => a.index - b.index)
 }

@@ -71,6 +71,8 @@ export type CaptureStopReason =
   | 'end-unconfirmed'
   /** Page position became unreadable mid-book. */
   | 'no-page-nav'
+  /** The reader showed a screen whose image never arrived. */
+  | 'no-page-image'
   /** Metadata written mid-capture; the run never reached an end state. */
   | 'interrupted'
 

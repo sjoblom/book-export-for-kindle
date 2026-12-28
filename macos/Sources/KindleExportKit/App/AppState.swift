@@ -71,6 +71,19 @@ public final class BookJob {
     self.queuedAt = queuedAt
   }
 
+  /// Back to waiting, as if it had not been started. Pages captured before it
+  /// stopped are only part of the book, so the next go captures it afresh.
+  func waitAgain() {
+    status = .queued
+    forceCapture = true
+    captured = nil
+    capturedPage = nil
+    capturedTotal = nil
+    transcribed = nil
+    transcribedTotal = nil
+    warnings = []
+  }
+
   var orderedJSON: OrderedJSON {
     .object([
       ("asin", .string(asin)),

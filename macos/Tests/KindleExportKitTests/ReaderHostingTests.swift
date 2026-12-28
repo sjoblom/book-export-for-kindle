@@ -146,6 +146,35 @@ final class ReaderHostingTests: XCTestCase {
     XCTAssertGreaterThanOrEqual(checks, NativeBackend.signedInPollsNeeded)
   }
 
+  /// Real failures from WebKit: a port nothing listens on, a name that does
+  /// not exist, and a port WebKit refuses to use (reported quite differently).
+  func testNoConnectionIsNotMistakenForSignedOut() async throws {
+    for address in ["https://127.0.0.1:48123/", "https://nowhere.invalid/", "https://127.0.0.1:1/"] {
+      try await checkUnreachable(address)
+    }
+  }
+
+  private func checkUnreachable(_ address: String) async throws {
+    let backend = try makeBackend()
+    // Should sign-in be opened after all, don't wait ten minutes for a person.
+    backend.isSignedIn = { _ in true }
+    backend.session.startLoading = { webView, _ in
+      webView.load(URLRequest(url: URL(string: address)!))
+    }
+    var placements: [NativeBackend.ReaderPlacement] = []
+    backend.onPlacementChange = { placements.append($0) }
+
+    do {
+      _ = try await backend.fetchLibrary()
+      XCTFail("expected an error")
+    } catch { XCTAssertEqual(error as? ReaderSession.UnreachableError, .init()) }
+    do {
+      _ = try await backend.signIn()
+      XCTFail("expected an error")
+    } catch { XCTAssertEqual(error as? ReaderSession.UnreachableError, .init()) }
+    XCTAssertEqual(placements, [], "no blank sign-in page (\(address))")
+  }
+
   func testWithoutAShellTheReaderStaysInItsHost() async throws {
     let backend = try makeBackend()
     backend.isSignedIn = { _ in false }

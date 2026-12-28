@@ -348,6 +348,8 @@ export const MAX_RECOVERIES_AT_UNCONFIRMED_END = 1
  * - `end-unconfirmed`: the same on the last numbered page (see above).
  * - `no-page-nav`: the footer became unreadable, which is a rendering fault,
  *   not a position — a reload redraws it.
+ * - `no-page-image`: a screen was shown but its image never arrived; a fresh
+ *   load renders it again.
  *
  * `end-of-book` and `past-last-content-page` are the book telling us it has
  * finished, and `interrupted` is not a decision the capture loop ever makes.
@@ -356,7 +358,8 @@ const STALL_REASONS: ReadonlySet<CaptureStopReason> =
   new Set<CaptureStopReason>([
     'navigation-failed',
     'end-unconfirmed',
-    'no-page-nav'
+    'no-page-nav',
+    'no-page-image'
   ])
 
 /** Whether a stop reason is a stall that a recovery might get past. */

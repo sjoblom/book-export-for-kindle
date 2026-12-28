@@ -229,6 +229,34 @@ enum ReaderScripts {
     return JSON.stringify(el ? el.getAttribute('src') : null);
     """#
 
+  /// Args: `selector`. Start noting every `src` the image takes from now on,
+  /// including ones replaced before anyone could ask for them.
+  static let watchImageSources = #"""
+    if (__kx.watch) __kx.watch.observer.disconnect();
+    const current = () => {
+      const el = document.querySelector(selector) || __kx.all(selector)[0];
+      return el ? el.getAttribute('src') : null;
+    };
+    const seen = new Set();
+    const note = () => { const src = current(); if (src) seen.add(src); };
+    note();
+    const observer = new MutationObserver(note);
+    observer.observe(document.documentElement,
+      { subtree: true, childList: true, attributes: true, attributeFilter: ['src'] });
+    __kx.watch = { observer, seen };
+    return JSON.stringify(true);
+    """#
+
+  /// No args. Stop, and say how many different ones there were — the one
+  /// showing at the start included.
+  static let countImageSources = #"""
+    if (!__kx.watch) return JSON.stringify(0);
+    __kx.watch.observer.disconnect();
+    const count = __kx.watch.seen.size;
+    __kx.watch = null;
+    return JSON.stringify(count);
+    """#
+
   /// Args: `selector`. The first match's textContent, null when absent.
   static let textContent = #"""
     const el = document.querySelector(selector) || __kx.all(selector)[0];
@@ -333,6 +361,8 @@ enum ReaderScripts {
     ("elementCenter", ["spec"], elementCenter),
     ("exists", ["spec"], exists),
     ("imageSource", ["selector"], imageSource),
+    ("watchImageSources", ["selector"], watchImageSources),
+    ("countImageSources", [], countImageSources),
     ("textContent", ["selector"], textContent),
     ("count", ["selector"], count),
     ("usableChevron", ["selector"], usableChevron),

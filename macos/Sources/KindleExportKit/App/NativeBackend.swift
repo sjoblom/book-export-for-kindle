@@ -118,8 +118,9 @@ public final class NativeBackend: NSObject, AppBackend {
 
   /// session.ts `interactiveLogin`: open the library; if Amazon wants a
   /// sign-in, show its page and watch the address until it lands back on
-  /// the reader, then put the reader away again.
-  public func signIn() async -> Bool {
+  /// the reader, then put the reader away again. Throws
+  /// `ReaderSession.UnreachableError` rather than show an empty page.
+  public func signIn() async throws -> Bool {
     park()
     do {
       try await session.load(Self.libraryURL)
@@ -127,6 +128,8 @@ public final class NativeBackend: NSObject, AppBackend {
       // scripted redirect, and checking before it has happened reads as
       // "already signed in".
       try await Task.sleep(nanoseconds: Self.redirectSettleNanoseconds)
+    } catch let error as ReaderSession.UnreachableError {
+      throw error
     } catch {
       return false
     }

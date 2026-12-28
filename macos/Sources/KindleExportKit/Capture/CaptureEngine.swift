@@ -103,6 +103,18 @@ public final class CaptureEngine {
 
   enum TurnMethod { case key, mouse }
 
+  /// How a request for the next page went.
+  enum TurnOutcome {
+    case sent
+    /// An earlier request landed after all, so none was sent.
+    case alreadyTurned
+    /// No chevron to turn with — the usual state of the final screen.
+    case noChevron
+  }
+
+  /// How long a reload keeps trying to reach Amazon.
+  static let reconnectTimeout: TimeInterval = 120
+
   public init(session: ReaderSession, options: Options, core: JSCore) {
     self.session = session
     self.options = options
@@ -198,20 +210,30 @@ public final class CaptureEngine {
       }
       guard let pageNav else { throw CaptureError.failed("expected a page nav") }
 
-      guard let src = await session.imageSource(Self.mainImageSelector) else {
-        throw CaptureError.failed("no page image (index \(index); page \(currentPage))")
+      // A screen without its image is the reader misbehaving, not the end of
+      // the book: reload and resume, as for a page that will not turn.
+      let imageMissing = CaptureStop(complete: false, reason: "no-page-image")
+      guard let src = try await currentImageSource() else {
+        info("no page image (index \(index); page \(currentPage))")
+        if try await recoverOrStop(imageMissing) { continue }
+        break
       }
-      let blob = try await takeBlob(src)
-      guard let blob else {
+      guard let blob = try await takeBlob(src) else {
         let evicted = session.blobs.recentlyEvicted.first { $0.url == src }
         info(
           "blob store: \(session.blobs.count) waiting, \(session.blobs.consumedCount) consumed; "
             + (evicted.map { "this one arrived at consumption \($0.arrivedAt) and was aged out" }
               ?? "this one never arrived"))
-        throw CaptureError.failed(
-          "no blob found for src: \(src) (index \(index); page \(currentPage))")
+        info("no blob found for src: \(src) (index \(index); page \(currentPage))")
+        if try await recoverOrStop(imageMissing) { continue }
+        break
       }
-      let image = try CaptureSupport.downscaledPNG(blob.data)
+      let image: Data
+      do { image = try CaptureSupport.downscaledPNG(blob.data) } catch {
+        info("unreadable page image (index \(index); page \(currentPage)): \(error)")
+        if try await recoverOrStop(imageMissing) { continue }
+        break
+      }
       let screenHash = CaptureSupport.sha256Hex(image)
 
       var skipScreen = false
@@ -277,18 +299,34 @@ public final class CaptureEngine {
         as: Bool.self)
       let maxAttempts = try core.call("maxNavigationAttempts", onLast, as: Int.self)
       var observations: [NavigationResult] = []
+      // Page turns actually sent for this screen.
+      var turnsSent = 0
 
       while true {
         try await sleep(0.1)
 
         let clickTimeout = try core.call("chevronClickTimeoutMs", onLast, as: Double.self)
-        let clickFailed = !(try await turnPage(
-          from: src, chevronTimeout: clickTimeout / 1000, quiet: onLast))
+        let turn = try await turnPage(
+          from: src, chevronTimeout: clickTimeout / 1000, quiet: onLast,
+          isRetry: turnsSent > 0)
+        let clickFailed = turn == .noChevron
+        if turn == .sent { turnsSent += 1 }
         let timeout = try core.call(
           "navigationTimeoutMs",
           NavigationTimeoutInput(onLastNumberedPage: onLast, clickFailed: clickFailed),
           as: Double.self)
         let navigated = try await waitForSourceChange(from: src, timeout: timeout / 1000)
+
+        // More than one turn was sent, so a reader that was only slow may act
+        // on both and pass a screen nobody saw. Going back to the last page
+        // captured picks that screen up; the ones already saved are recognised.
+        if navigated, turnsSent > 1, try await passedAScreen() {
+          info("the reader turned more than one screen at once (page \(currentPage))")
+          if !(try await recoverOrStop(CaptureStop(complete: false, reason: "navigation-failed"))) {
+            done = true
+          }
+          break
+        }
 
         if let stallAt = options.simulateStallAtPage, currentPage >= stallAt, !simulatedStallDone {
           info("simulating a reader stall at page \(currentPage)")
@@ -304,10 +342,6 @@ public final class CaptureEngine {
             info("Amazon signed the reader out (page \(currentPage))")
           case .readerLost:
             info("the reader is no longer showing the book (page \(currentPage))")
-          case .stalled:
-            // A method that didn't move a reader offering a next page: try
-            // the other one on the next attempt.
-            preferredTurn = preferredTurn == .key ? .mouse : .key
           default: break
           }
         }
@@ -471,7 +505,19 @@ public final class CaptureEngine {
   private func reloadReader(at pageNumber: Int) async throws {
     // Object URLs die with their document.
     session.blobs.removeAll()
-    try await openReader(timeout: 60)
+    // A connection that dropped (Wi-Fi coming back after sleep, say) often
+    // returns within moments; failing at once would use up every reload.
+    let deadline = Date().addingTimeInterval(Self.reconnectTimeout)
+    while true {
+      do {
+        try await openReader(timeout: 60)
+        break
+      } catch let error as ReaderSession.UnreachableError {
+        if Date() >= deadline { throw error }
+        info("can't reach Amazon; trying again...")
+        try await sleep(5)
+      }
+    }
     guard try await session.waitFor(ElementSpec(Self.mainImageSelector, visible: false), timeout: 60)
     else { throw CaptureError.failed("the reader did not show a page after reloading") }
     _ = await dismissPossibleAlert()
@@ -524,6 +570,9 @@ public final class CaptureEngine {
         return true
       } catch is CancellationError {
         throw CancellationError()
+      } catch CaptureError.needsSignIn {
+        // The person said no; reloading would only ask them again.
+        throw CaptureError.needsSignIn
       } catch {
         // Counted all the same, so a reader that can't be reloaded runs out
         // of attempts instead of looping.
@@ -777,19 +826,50 @@ public final class CaptureEngine {
   }
 
   /// The capture loop's "click the next-page chevron": wait (up to
-  /// `chevronTimeout`) for a visible chevron, then turn. Returns false — the
-  /// TS `clickFailed` — when there was no chevron to turn with, which is the
-  /// usual state of the final screen.
-  private func turnPage(from _: String, chevronTimeout: TimeInterval, quiet: Bool) async throws
-    -> Bool
-  {
+  /// `chevronTimeout`) for a visible chevron, then turn. `.noChevron` is the
+  /// TS `clickFailed`.
+  ///
+  /// On a retry the screen is looked at once more first: a turn that took
+  /// longer than its timeout may have landed since, and turning again would
+  /// leave the screen now showing uncaptured.
+  private func turnPage(
+    from src: String, chevronTimeout: TimeInterval, quiet: Bool, isRetry: Bool
+  ) async throws -> TurnOutcome {
     let chevron = ElementSpec(Self.nextChevronSelector)
     guard try await session.waitFor(chevron, timeout: chevronTimeout) else {
       if !quiet { info("unable to find the next page button") }
-      return false
+      return .noChevron
+    }
+    if isRetry {
+      // Watching starts before the look, so nothing falls in between.
+      _ = await session.run(
+        ReaderScripts.watchImageSources, ["selector": Self.mainImageSelector], as: Bool.self)
+      if let now = await session.imageSource(Self.mainImageSelector), now != src {
+        return .alreadyTurned
+      }
+      // The input that didn't move it: try the other one.
+      preferredTurn = preferredTurn == .key ? .mouse : .key
     }
     await turn(backwards: false, chevron: Self.nextChevronSelector)
-    return true
+    return .sent
+  }
+
+  /// Whether the reader has shown more than one new screen since the retry
+  /// was sent, given a moment for a second turn to land.
+  private func passedAScreen() async throws -> Bool {
+    try await sleep(1.5)
+    let shown = await session.run(ReaderScripts.countImageSources, as: Int.self) ?? 0
+    return shown > 2  // The screen turned from, the next one, and another.
+  }
+
+  /// The page image's `src`, giving a reader between renders a moment.
+  private func currentImageSource() async throws -> String? {
+    var src: String?
+    _ = try await session.waitFor(timeout: 5) {
+      src = await self.session.imageSource(Self.mainImageSelector)
+      return src != nil
+    }
+    return src
   }
 
   /// Whether the main image's `src` changed within `timeout` — the most
