@@ -13,7 +13,7 @@ public enum CommandLineOptions {
   /// build when they differ, and a test checks it. The bundled tool reports
   /// the app's Info.plist version instead (`resolvedVersion`), which the same
   /// script writes from package.json.
-  public static let version = "0.3.0"
+  public static let version = "0.3.1"
   public static let programName = "book-export"
   /// The app's bundle identifier (scripts/package-app.sh).
   public static let appBundleIdentifier = "com.kindle-export.app"

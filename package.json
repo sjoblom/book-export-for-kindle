@@ -1,6 +1,6 @@
 {
   "name": "book-export",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Export Kindle books you own as clean markdown, locally.",
   "license": "MIT",
   "author": "Emil Sjöblom",
