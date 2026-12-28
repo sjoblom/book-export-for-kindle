@@ -134,6 +134,8 @@ public struct BookMetadataFile: Sendable {
   public let toc: [TocEntry]
   public let title: String?
   public let authorList: [String]?
+  /// `meta.language`, as Amazon spells it ("en", "ja", "pt-BR").
+  public let language: String?
   /// `capture.totalContentPages ?? nav.totalNumContentPages ?? nav.totalNumPages`,
   /// as the Node pipeline reports capture progress.
   public let totalContentPages: Int?
@@ -142,6 +144,18 @@ public struct BookMetadataFile: Sendable {
     struct Meta: Decodable {
       var title: String?
       var authorList: [String]?
+      var language: String?
+
+      enum CodingKeys: String, CodingKey { case title, authorList, language }
+
+      init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        title = try c.decodeIfPresent(String.self, forKey: .title)
+        authorList = try c.decodeIfPresent([String].self, forKey: .authorList)
+        // Only a hint for the text recognition: an odd value must not cost
+        // the title.
+        language = try? c.decodeIfPresent(String.self, forKey: .language)
+      }
     }
     struct Nav: Decodable {
       var totalNumContentPages: Int?
@@ -177,6 +191,7 @@ public struct BookMetadataFile: Sendable {
     toc = shape.toc ?? []
     title = shape.meta?.title
     authorList = shape.meta?.authorList
+    language = shape.meta?.language
     let total =
       shape.capture?.totalContentPages ?? shape.nav?.totalNumContentPages
       ?? shape.nav?.totalNumPages
@@ -184,6 +199,19 @@ public struct BookMetadataFile: Sendable {
   }
 
   public var rawJSON: RawJSON { RawJSON(raw) }
+
+  /// How far into the book the capture got, as a book page.
+  var reachedPage: Int { capture?.lastPage ?? pages.last?.page ?? 0 }
+
+  /// Whether this capture should take the place of `other`, an earlier one of
+  /// the same book: it finished, or it got at least as far as one that did not.
+  func supersedes(_ other: BookMetadataFile) -> Bool {
+    if pages.isEmpty { return false }
+    if capture?.complete == true { return true }
+    if other.capture?.complete == true { return false }
+    if reachedPage != other.reachedPage { return reachedPage > other.reachedPage }
+    return pages.count >= other.pages.count
+  }
 }
 
 /// A captured page with no text (capture-status.ts `MissingPage`).

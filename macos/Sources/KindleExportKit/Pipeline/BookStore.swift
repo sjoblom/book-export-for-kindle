@@ -136,6 +136,52 @@ public struct BookStore: Sendable {
     return CleanupResult(freed: size, removed: [dir.path])
   }
 
+  // MARK: capturing again
+
+  /// Where a new capture of a book that already has one is made: a hidden
+  /// folder inside the book's own, so the capture on disk stays whole until
+  /// there is something better to put in its place.
+  static let recaptureDir = ".recapture"
+
+  private var recaptureRoot: URL {
+    bookDir.appendingPathComponent(BookStore.recaptureDir, isDirectory: true)
+  }
+
+  /// The same book, stored in the recapture folder.
+  var recapture: BookStore { BookStore(outDir: recaptureRoot, asin: asin) }
+
+  /// Remove an unfinished or rejected new capture. Nothing there is fine.
+  func discardRecapture() throws {
+    guard FileManager.default.fileExists(atPath: recaptureRoot.path) else { return }
+    try FileManager.default.removeItem(at: recaptureRoot)
+  }
+
+  /// Replace this book's capture with the one in the recapture folder. The
+  /// moves are renames on one volume. metadata.json goes last: a stop before
+  /// it leaves the old metadata, whose missing images make the next run
+  /// capture afresh.
+  func adoptRecapture() throws {
+    let fm = FileManager.default
+    let new = recapture
+    let retired = recaptureRoot.appendingPathComponent("retired-pages", isDirectory: true)
+    let hadPages = fm.fileExists(atPath: pagesDir.path)
+    if hadPages { try fm.moveItem(at: pagesDir, to: retired) }
+    do {
+      try fm.moveItem(at: new.pagesDir, to: pagesDir)
+      guard rename(new.metadataURL.path, metadataURL.path) == 0 else {
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+      }
+    } catch {
+      // Put the old pages back; the new ones are still whole in `new` or here.
+      try? fm.removeItem(at: pagesDir)
+      if hadPages { try? fm.moveItem(at: retired, to: pagesDir) }
+      throw error
+    }
+    // The previous text was read from pages that are gone now.
+    try invalidateContent()
+    try discardRecapture()
+  }
+
   // MARK: page images
 
   /// utils.ts `resolveScreenshotPath`: `pages/…` is relative to the book

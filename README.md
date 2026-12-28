@@ -144,7 +144,10 @@ saved and carries on, up to three times. A capture that still can't finish, or
 whose run was interrupted, cannot be continued later: it is reported as
 incomplete, and the book has to be captured again from the beginning with
 `--force-capture` (the app shows a **Capture again** button on such a book
-instead). Transcription
+instead). In the Mac app, the copy you already have is only replaced if the new
+capture finishes or gets at least as far, and the Mac and its display are kept
+awake while pages are being captured (closing the lid still puts it to sleep).
+Transcription
 resumes at page granularity — if some pages fail, re-running retries only
 those, rather than paying to read the whole book again. Export is regenerated
 from `content.json` whenever it is asked for, so it costs nothing to redo. Use

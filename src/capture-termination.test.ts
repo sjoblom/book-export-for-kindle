@@ -411,8 +411,12 @@ describe('shouldRecover', () => {
     ).toEqual({ type: 'recover' })
   })
 
-  it('recovers from a lost footer and an unconfirmed end', () => {
-    for (const reason of ['no-page-nav', 'end-unconfirmed'] as const) {
+  it('recovers from a lost footer, a lost image and an unconfirmed end', () => {
+    for (const reason of [
+      'no-page-nav',
+      'no-page-image',
+      'end-unconfirmed'
+    ] as const) {
       expect(isStall(reason)).toBe(true)
       expect(shouldRecover({ reason, page: 371, recoveries: [] })).toEqual({
         type: 'recover'

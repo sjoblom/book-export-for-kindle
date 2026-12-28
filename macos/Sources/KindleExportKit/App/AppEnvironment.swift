@@ -16,8 +16,9 @@ public protocol AppBackend: AnyObject {
 
   /// Show Amazon's sign-in and wait for the person to complete it. `true`
   /// once Amazon confirms the session; `false` when they closed the window or
-  /// gave up (session.ts `interactiveLogin`).
-  func signIn() async -> Bool
+  /// gave up (session.ts `interactiveLogin`). Throws when Amazon can't be
+  /// reached, so there is no page to show.
+  func signIn() async throws -> Bool
 
   /// Forget the Amazon session (its cookies and site data), so the next
   /// library read finds nobody signed in.

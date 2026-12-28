@@ -1231,7 +1231,7 @@ function renderNotices() {
       if (waiting) text += ' ' + plural(waiting, 'more book', 'more books') + ' waiting.'
     } else {
       title = plural(waiting, 'book', 'books') + ' waiting'
-      text = state.busy === 'login'
+      text = state.busy === 'login' || state.amazon === 'signed-out'
         ? 'Exporting starts once you have signed in to Amazon.'
         : state.busy === 'library'
           ? 'Exporting starts as soon as your library has finished loading.'

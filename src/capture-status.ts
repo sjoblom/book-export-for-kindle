@@ -22,6 +22,7 @@ const CAPTURE_STOP_REASONS: Record<CaptureStopReason, string> = {
   'end-unconfirmed':
     'the reader still offered a next page but would not turn to it',
   'no-page-nav': 'lost track of the page position',
+  'no-page-image': 'the image of the next page never arrived',
   interrupted: 'the run was interrupted'
 }
 

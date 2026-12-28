@@ -26,6 +26,15 @@ public final class ReaderSession: NSObject {
     public var description: String { message }
   }
 
+  /// Amazon's site could not be loaded at all: no internet, or no answer.
+  /// Not the same as being signed out, which only a page of Amazon's can say.
+  public struct UnreachableError: LocalizedError, Equatable {
+    public init() {}
+    public var errorDescription: String? {
+      "Can’t reach Amazon. Check your internet connection, then try again."
+    }
+  }
+
   /// A network response the hooks copied out (already filtered to the three
   /// kinds the capture wants).
   public enum NetworkCapture: Sendable {
@@ -79,6 +88,14 @@ public final class ReaderSession: NSObject {
   private let clientWorld = WKContentWorld.world(name: "KindleExport")
   private var eventNumber = 0
   public private(set) var webContentProcessTerminated = false
+  /// Whether anything has arrived for the latest `load`, and whether it failed
+  /// before that.
+  private var loadCommitted = false
+  private var loadFailed = false
+  /// Starts a navigation (tests serve a page of their own instead).
+  var startLoading: @MainActor (WKWebView, URL) -> Void = { webView, url in
+    webView.load(URLRequest(url: url))
+  }
 
   /// - Parameter window: a window to host the reader in; when nil, an
   ///   invisible `ReaderHostWindow` (1280×720, off-screen, not yet ordered
@@ -236,19 +253,31 @@ public final class ReaderSession: NSObject {
 
   /// Load `url` and wait until loading finishes, or a sign-in page shows up
   /// instead (the redirect for an expired session), or `timeout` passes.
+  /// Throws `UnreachableError` when no page arrived at all.
   public func load(_ url: URL, timeout: TimeInterval = 30) async throws {
     webContentProcessTerminated = false
-    webView.load(URLRequest(url: url))
+    loadCommitted = false
+    loadFailed = false
+    startLoading(webView, url)
     let deadline = Date().addingTimeInterval(timeout)
     // `isLoading` flips on asynchronously; don't mistake "not started yet"
     // for "finished".
     try await Task.sleep(nanoseconds: 200_000_000)
     while webView.isLoading, !isOnSignIn {
+      if loadFailed { throw UnreachableError() }
       if Date() > deadline {
+        if !loadCommitted { throw UnreachableError() }
         log?("loading \(url.absoluteString) timed out; continuing")
         return
       }
       try await Task.sleep(nanoseconds: 100_000_000)
+    }
+    // Finished, yet nothing arrived: whatever WebKit calls the reason, there
+    // is no page. A moment's grace, for a redirect between two navigations.
+    let settled = Date().addingTimeInterval(1)
+    while !loadCommitted, !isOnSignIn {
+      if loadFailed || Date() > settled { throw UnreachableError() }
+      try await Task.sleep(nanoseconds: 50_000_000)
     }
   }
 
@@ -626,6 +655,22 @@ public final class ReaderSession: NSObject {
 }
 
 extension ReaderSession: WKNavigationDelegate {
+  public func webView(_: WKWebView, didCommit _: WKNavigation!) {
+    loadCommitted = true
+    loadFailed = false
+  }
+
+  public func webView(
+    _: WKWebView, didFailProvisionalNavigation _: WKNavigation!, withError error: Error
+  ) {
+    let error = error as NSError
+    // Cancelled is one navigation replacing another, and WebKit's own domain
+    // is about downloads and policies; neither says the network is down.
+    guard error.domain == NSURLErrorDomain, error.code != NSURLErrorCancelled else { return }
+    log?("loading failed: \(error.localizedDescription)")
+    if !loadCommitted { loadFailed = true }
+  }
+
   public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
     webContentProcessTerminated = true
     log?("the reader's web content process terminated")
